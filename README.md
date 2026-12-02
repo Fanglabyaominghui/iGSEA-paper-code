@@ -36,6 +36,11 @@ output, and resource paths before running on another system.
 
 Please cite the accompanying iGSEA manuscript when using this code.
 
+## Archival DOI
+
+- Version 1.0.0: [10.5281/zenodo.24744260](https://doi.org/10.5281/zenodo.24744260)
+- All versions: [10.5281/zenodo.24744259](https://doi.org/10.5281/zenodo.24744259)
+
 ## License
 
 GPL-3.
