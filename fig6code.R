@@ -1,5 +1,7 @@
+
 # ==========================================================
-# Figure 6 (a-i) & Supplementary Figure (a-c) 精简终版脚本
+# Figure 6 (a-i) & Supplementary Figure S2 (a-c)
+# Reproducible analysis & plotting script (v2)
 # ==========================================================
 suppressPackageStartupMessages({
   library(Seurat)
@@ -13,12 +15,11 @@ suppressPackageStartupMessages({
   library(UCell)
   library(msigdbr)
   library(randomForest)
+  library(iGSEA)
 })
 
-set.seed(123)
-
 # ==========================================================
-# 0. 路径、数据读取、小鼠 Hallmark 加载与 14pt 排版规范
+# 0. Paths, iGSEA_preranked fallback, data & 14pt theme
 # ==========================================================
 rds_path <- "E:/deskup/igsea/data/tp53/GSE282725_RAW/results_author_like/03_integrated_no17_annotated_final.rds"
 outdir   <- "E:/deskup/igsea/results/figures/figure6"
@@ -41,12 +42,71 @@ theme_14pt <- theme_classic(base_size = 14, base_family = "Arial") +
     plot.margin       = ggplot2::margin(5, 5, 5, 5)
   )
 
-# 直接读取已保存对象与小鼠 Hallmark 基因集（需确保 iGSEA_preranked 已在环境中）
+# Standalone fallback in case iGSEA_preranked is not already loaded in workspace
+if (!exists("iGSEA_preranked")) {
+  iGSEA_preranked <- function(gene_list, geneset, Param = 1, method = "twoweight",
+                              gs.size.threshold.min = 5, gs.size.threshold.max = 1000,
+                              cor.size.threshold = 2, reverse.sign = FALSE, droptie = FALSE) {
+    gene_list <- gene_list[!duplicated(names(gene_list))]
+    cor <- as.numeric(gene_list); gene.labels <- names(gene_list)
+    keep <- is.finite(cor) & !is.na(gene.labels)
+    cor <- cor[keep]; gene.labels <- gene.labels[keep]
+    if (reverse.sign) cor <- -cor
+    
+    gs <- lapply(geneset, function(x) intersect(unique(unlist(strsplit(x, "\\t"))), gene.labels))
+    gs_len <- vapply(gs, length, integer(1))
+    gs <- gs[gs_len >= gs.size.threshold.min & gs_len <= gs.size.threshold.max]
+    
+    Ng <- length(gs); gs.names <- names(gs)
+    pos.cor <- cor[cor > 0]; neg.cor <- cor[cor < 0]
+    label.pos <- gene.labels[cor > 0]; label.neg <- gene.labels[cor < 0]
+    
+    pos.p <- neg.p <- pos.ES <- neg.ES <- pos.ES.norm <- neg.ES.norm <- rep(NA_real_, Ng)
+    for (i in seq_len(Ng)) {
+      idx_all <- unique(na.omit(match(gs[[i]], gene.labels)))
+      gcor <- cor[idx_all]
+      
+      pos.sub <- gcor[gcor > 0]
+      if (length(pos.sub) >= cor.size.threshold) {
+        idx <- na.omit(match(gene.labels[idx_all][gcor > 0], label.pos))
+        res <- ks.test.weight.effective(pos.sub, pos.cor[-idx], method = method, Param = Param,
+                                        alternative = "greater", droptie = droptie)
+        pos.p[i] <- res$p.value; pos.ES[i] <- res$ES; pos.ES.norm[i] <- res$ES.norm
+      }
+      neg.sub <- gcor[gcor < 0]
+      if (length(neg.sub) >= cor.size.threshold) {
+        idx <- na.omit(match(gene.labels[idx_all][gcor < 0], label.neg))
+        res <- ks.test.weight.effective(neg.sub, neg.cor[-idx], method = method, Param = Param,
+                                        alternative = "less", droptie = droptie)
+        neg.p[i] <- res$p.value; neg.ES[i] <- res$ES; neg.ES.norm[i] <- res$ES.norm
+      }
+    }
+    
+    report.pos <- data.frame(GS = gs.names, pos.ES = pos.ES, p.vals = pos.p, pos.ES.norm = pos.ES.norm)
+    report.neg <- data.frame(GS = gs.names, neg.ES = neg.ES, p.vals = neg.p, neg.ES.norm = neg.ES.norm)
+    sign.p <- ifelse(is.na(pos.p) & is.na(neg.p), NA,
+                     ifelse(is.na(pos.p), -1, ifelse(is.na(neg.p), 1, ifelse(pos.p < neg.p, 1, -1))))
+    
+    r1 <- report.pos[which(sign.p == 1), ]; r2 <- report.neg[which(sign.p == -1), ]
+    list(report1 = r1[order(r1$p.vals), ], report2 = r2[order(r2$p.vals), ])
+  }
+}
+
+# Load Seurat object
 seurat_obj <- readRDS(rds_path)
 DefaultAssay(seurat_obj) <- "RNA"
 
-m_df <- msigdbr(species = "Mus musculus", category = "H")
-hallmark_list <- lapply(split(m_df$gene_symbol, m_df$gs_name), unique)
+# Reuse existing hallmark_list in workspace if present (matching fig6.R behavior);
+# otherwise load mouse Hallmark gene sets via msigdbr
+if (!exists("hallmark_list")) {
+  m_df <- msigdbr(species = "Mus musculus", category = "H")
+  hallmark_list <- lapply(split(m_df$gene_symbol, m_df$gs_name), unique)
+  message("[Info] Loaded hallmark_list via msigdbr (species='Mus musculus', category='H'): ",
+          length(hallmark_list), " pathways")
+} else {
+  message("[Info] Reusing existing hallmark_list from workspace: ",
+          length(hallmark_list), " pathways")
+}
 
 celltype_levels <- c("Luminal", "Basal", "SV", "Stroma", "Monocytes", "Macrophage", "B cells", "T/NK cells")
 seurat_obj$celltype_manual <- factor(seurat_obj$celltype_manual, levels = celltype_levels)
@@ -56,7 +116,9 @@ cell_cols   <- c("Luminal" = "#E64B35", "Basal" = "#4DBBD5", "SV" = "#00A087", "
                  "Monocytes" = "#F39B7F", "Macrophage" = "#8491B4", "B cells" = "#91D1C2", "T/NK cells" = "#DC0000")
 
 # ==========================================================
-# 1. Figure 6a–c: 全局 UMAP & 配对细胞比例柱状图
+# 1. Figure 6a-c: Global UMAP & paired cell composition
+# Note: DimPlot(shuffle = TRUE) internally calls set.seed(1) in Seurat,
+# so downstream stochastic steps explicitly reset their own seed.
 # ==========================================================
 p_a <- DimPlot(seurat_obj, reduction = "umap_no17", group.by = "celltype_manual",
                pt.size = 0.35, stroke = 0, shuffle = TRUE) +
@@ -72,7 +134,6 @@ p_b <- DimPlot(seurat_obj, reduction = "umap_no17", group.by = "sample",
 ggsave(file.path(outdir, "Figure6B_UMAP_Sample.pdf"),
        rasterise(p_b, layers = "Point", dpi = 600), width = 5.2, height = 4.5, device = pdf_dev)
 
-# Fig. 6c: P vs PF 配对堆叠柱状图（带虚线连线与色带）
 x_pos_map <- c("P12" = 1.0, "PF12" = 2.0, "P18" = 3.35, "PF18" = 4.35, "XP" = 5.7, "XPF" = 6.7)
 bar_w <- 0.65
 
@@ -125,7 +186,7 @@ p_c <- ggplot() +
 ggsave(file.path(outdir, "Figure6C_CellRatio_paired.pdf"), p_c, width = 6.5, height = 4.5, device = pdf_dev)
 
 # ==========================================================
-# 2. 补充图 a: 12 个经典 Marker 基因 DotPlot
+# 2. Supplementary Figure S2a: Canonical marker DotPlot
 # ==========================================================
 marker_genes <- c("Epcam", "Krt8", "Krt5", "Trp63", "Krt6a", "Pate4",
                   "Lum", "S100a8", "Lyz2", "Ms4a1", "Cd3e", "Nkg7")
@@ -141,36 +202,51 @@ p_dot <- DotPlot(seurat_obj, features = markers, group.by = "celltype_manual",
 ggsave(file.path(outdir, "FigureS_a_CellType_Marker_DotPlot.pdf"), p_dot, width = 9.5, height = 5.0, device = pdf_dev)
 
 # ==========================================================
-# 3. 提取 Luminal/Basal 子集 (剔除 XP) & Figure 6d (iGSEA)
+# 3. Luminal/Basal subset (excluding XP) & Figure 6d (iGSEA)
 # ==========================================================
 epi_obj <- subset(seurat_obj, subset = celltype_manual %in% c("Luminal", "Basal") & !grepl("XP", sample))
 DefaultAssay(epi_obj) <- "RNA"
 
-epi_obj$Contrast_Group <- ifelse(epi_obj$celltype_manual == "Basal", "Target", "Control")
-epi_obj$PseudoRep <- paste0(epi_obj$Contrast_Group, ".Rep", sample(1:3, ncol(epi_obj), replace = TRUE))
-Idents(epi_obj) <- "PseudoRep"
+run_epi_igsea <- function(obj, gs_list, seed_val) {
+  set.seed(seed_val)
+  obj$Contrast_Group <- ifelse(obj$celltype_manual == "Basal", "Target", "Control")
+  obj$PseudoRep <- paste0(obj$Contrast_Group, ".Rep", sample(1:3, ncol(obj), replace = TRUE))
+  Idents(obj) <- "PseudoRep"
+  
+  pb_counts <- AggregateExpression(obj, assays = "RNA", return.seurat = FALSE)$RNA
+  pb_meta   <- data.frame(
+    Sample = colnames(pb_counts),
+    Group  = factor(sub("\\.Rep.*", "", colnames(pb_counts)), levels = c("Control", "Target"))
+  )
+  design <- model.matrix(~ Group, data = pb_meta)
+  fit    <- glmFit(estimateDisp(calcNormFactors(DGEList(counts = pb_counts, samples = pb_meta)), design), design)
+  de     <- topTags(glmLRT(fit, coef = "GroupTarget"), n = Inf)$table
+  
+  gene_ranks <- sort(setNames(-log10(pmax(de$PValue, 1e-300)) * sign(de$logFC), rownames(de)), decreasing = TRUE)
+  igsea_res  <- iGSEA_preranked(gene_ranks, gs_list, method = "twoweight", reverse.sign = FALSE)
+  
+  r1 <- if (!is.null(igsea_res$report1) && nrow(igsea_res$report1)) {
+    dplyr::transmute(igsea_res$report1, Pathway = GS, Direction = "Positive",
+                     ES = pos.ES, ES_norm = pos.ES.norm, NES = abs(pos.ES / pos.ES.norm), P_value = p.vals)
+  } else NULL
+  r2 <- if (!is.null(igsea_res$report2) && nrow(igsea_res$report2)) {
+    dplyr::transmute(igsea_res$report2, Pathway = GS, Direction = "Negative",
+                     ES = -abs(neg.ES), ES_norm = neg.ES.norm, NES = -abs(neg.ES / neg.ES.norm), P_value = p.vals)
+  } else NULL
+  
+  df_all <- dplyr::bind_rows(r1, r2) %>% dplyr::mutate(FDR = p.adjust(P_value, method = "BH"))
+  list(gene_ranks = gene_ranks, igsea_res = igsea_res, df_all = df_all)
+}
 
-pb_counts <- AggregateExpression(epi_obj, assays = "RNA", return.seurat = FALSE)$RNA
-pb_meta   <- data.frame(Sample = colnames(pb_counts),
-                        Group = factor(sub("\\.Rep.*", "", colnames(pb_counts)), levels = c("Control", "Target")))
-design <- model.matrix(~ Group, data = pb_meta)
-fit    <- glmFit(estimateDisp(calcNormFactors(DGEList(counts = pb_counts, samples = pb_meta)), design), design)
-de     <- topTags(glmLRT(fit, coef = "GroupTarget"), n = Inf)$table
+# Explicit set.seed(123) right before PseudoRep sampling (prevents DimPlot(shuffle=TRUE) from overwriting seed)
+epi_igsea <- run_epi_igsea(epi_obj, hallmark_list, seed_val = 123)
+gene_ranks   <- epi_igsea$gene_ranks
+igsea_res    <- epi_igsea$igsea_res
+df_igsea_all <- epi_igsea$df_all
 
-gene_ranks <- sort(setNames(-log10(pmax(de$PValue, 1e-300)) * sign(de$logFC), rownames(de)), decreasing = TRUE)
-igsea_res  <- iGSEA_preranked(gene_ranks, hallmark_list, method = "twoweight", reverse.sign = FALSE)
-
-r1 <- if (!is.null(igsea_res$report1) && nrow(igsea_res$report1)) {
-  dplyr::transmute(igsea_res$report1, Pathway = GS, Direction = "Positive",
-                   ES = pos.ES, ES_norm = pos.ES.norm, NES = abs(pos.ES / pos.ES.norm), P_value = p.vals)
-} else NULL
-r2 <- if (!is.null(igsea_res$report2) && nrow(igsea_res$report2)) {
-  dplyr::transmute(igsea_res$report2, Pathway = GS, Direction = "Negative",
-                   ES = -abs(neg.ES), ES_norm = neg.ES.norm, NES = -abs(neg.ES / neg.ES.norm), P_value = p.vals)
-} else NULL
-
-df_igsea_all <- dplyr::bind_rows(r1, r2) %>% dplyr::mutate(FDR = p.adjust(P_value, method = "BH"))
-df_table_s4  <- df_igsea_all %>% dplyr::filter(!is.na(P_value) & P_value < 0.05) %>% dplyr::arrange(dplyr::desc(NES))
+df_table_s4 <- df_igsea_all %>%
+  dplyr::filter(!is.na(P_value) & P_value < 0.05) %>%
+  dplyr::arrange(dplyr::desc(NES))
 write.csv(df_table_s4, file.path(outdir, "TableS4.csv"), row.names = FALSE)
 
 path_df <- dplyr::bind_rows(
@@ -187,7 +263,7 @@ p_d <- ggplot(path_df, aes(NES, Pathway_Clean, fill = -log10(P_value))) +
 ggsave(file.path(outdir, "Figure6D_iGSEA_Pathways.pdf"), p_d, width = 7.5, height = 5.0, device = pdf_dev)
 
 # ==========================================================
-# 4. Figure 6e (UCell 小提琴图) & 补充图 b (4 特征 FeaturePlot)
+# 4. Figure 6e (UCell violins) & Supplementary Figure S2b
 # ==========================================================
 gene_sets <- list(
   Luminal_Classic = c("Foxa1", "Ar", "Krt8", "Krt18", "Cd24a"),
@@ -231,13 +307,15 @@ plot_high_contrast_fp <- function(obj, feature, title, color_lab, out_pdf) {
 
 supp_b_feats <- c("Foxa1" = "Foxa1 Expression", "Luminal_Classic_UCell" = "Luminal Score",
                   "Basal_Classic_UCell" = "Basal Score", "EMT_Pathway_UCell" = "EMT Score")
+supp_b_labs  <- c("Foxa1" = "Expr", "Luminal_Classic_UCell" = "Score",
+                  "Basal_Classic_UCell" = "Score", "EMT_Pathway_UCell" = "Score")
 for (f in names(supp_b_feats)) {
-  plot_high_contrast_fp(epi_obj, f, supp_b_feats[[f]], "Score",
+  plot_high_contrast_fp(epi_obj, f, supp_b_feats[[f]], supp_b_labs[[f]],
                         file.path(outdir, paste0("FigureS_b_FeaturePlot_", f, ".pdf")))
 }
 
 # ==========================================================
-# 5. Figure 6f: iGSEA EMT 运行富集曲线 (Top 10 Leading-Edge)
+# 5. Figure 6f: iGSEA EMT running enrichment curve (Top 10)
 # ==========================================================
 emt_name  <- "HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION"
 emt_genes <- unique(hallmark_list[[emt_name]])
@@ -270,15 +348,13 @@ p_f <- ggplot(curve_df, aes(Rank, RES)) +
 ggsave(file.path(outdir, "Figure6F_iGSEA_EMT_Curve.pdf"), p_f, width = 6.0, height = 4.8, device = pdf_dev)
 
 # ==========================================================
-# 6. Figure 6g–h: 随机森林 EMT 基因重要性 & Transition vs EMT
-epi_obj$Transition_Score <- as.numeric(scale(epi_obj$Basal_Classic_UCell)) -
-  as.numeric(scale(epi_obj$Luminal_Classic_UCell))
-
-# 顺手核对一下相关性，应该和 Fig. 6h 上的 Pearson r = 0.444 一致
-cor(epi_obj$Transition_Score, epi_obj$EMT_Pathway_UCell, use = "complete.obs")
+# 6. Figure 6g-h: Random forest EMT gene importance & correlation
 # ==========================================================
+if (!"Transition_Score" %in% colnames(epi_obj@meta.data)) {
+  epi_obj$Transition_Score <- as.numeric(scale(epi_obj$Basal_Classic_UCell)) -
+    as.numeric(scale(epi_obj$Luminal_Classic_UCell))
+}
 md <- epi_obj@meta.data
-if (!"Transition_Score" %in% colnames(md)) stop("epi_obj@meta.data 缺少 Transition_Score")
 
 expr <- GetAssayData(epi_obj, assay = "RNA", layer = "data")
 emt_features <- unique(rownames(expr)[na.omit(match(toupper(emt_genes), toupper(rownames(expr))))])
@@ -301,6 +377,7 @@ center_sample <- function(z, grp) z - ave(z, grp, FUN = function(v) mean(v, na.r
 Xc <- as.data.frame(lapply(X, center_sample, grp = sid), check.names = FALSE)
 yc <- center_sample(y, sid)
 
+set.seed(123)
 rf_fit <- randomForest(x = Xc, y = yc, ntree = 1500, mtry = max(1, floor(sqrt(ncol(Xc)))), nodesize = 5, importance = TRUE)
 imp    <- importance(rf_fit, type = 1, scale = FALSE)
 rf_top10 <- data.frame(Gene = rownames(imp), RF_Importance = as.numeric(imp[, 1])) %>%
@@ -331,7 +408,7 @@ p_h <- ggplot(df_h, aes(Transition, EMT, color = CellType)) +
 ggsave(file.path(outdir, "Figure6H_Transition_vs_EMT.pdf"), p_h, width = 5.5, height = 4.5, device = pdf_dev)
 
 # ==========================================================
-# 7. Figure 6i (4 基因 FeaturePlot) & 补充图 c (4 基因小提琴图)
+# 7. Figure 6i (4 core EMT genes) & Supplementary Figure S2c
 # ==========================================================
 target_genes <- c("Tpm2", "Sparc", "Htra1", "Matn2")
 valid_genes  <- rownames(epi_obj[["RNA"]])[match(toupper(target_genes), toupper(rownames(epi_obj[["RNA"]])), nomatch = 0)]
@@ -357,7 +434,7 @@ for (g in valid_genes) {
 }
 
 # ==========================================================
-# 8. 打印 3.5 节 Results 所需全部精确数值
+# 8. Print numerical summary & verify against Fig. 6d / 6f
 # ==========================================================
 cat("\n=== 1. Global Dataset Dimensions & Luminal/Basal Proportions ===\n")
 cat("Total Genes:", nrow(seurat_obj), "| Total Cells:", ncol(seurat_obj), "\n")
@@ -365,13 +442,37 @@ print(ratio_df %>% dplyr::filter(celltype_manual %in% c("Luminal", "Basal")) %>%
         dplyr::mutate(Pct = round(100 * Proportion, 1)) %>%
         dplyr::select(sample, celltype_manual, Count, Pct) %>% as.data.frame())
 
-cat("\n=== 2. Epi Subset (Luminal/Basal, no XP) & iGSEA (TableS4) ===\n")
+cat("\n=== 2. Epi Subset & iGSEA Summary (TableS4, seed=123 right before PseudoRep) ===\n")
 print(table(epi_obj$celltype_manual, ifelse(grepl("PF", epi_obj$sample), "PF", "P")))
 cat(sprintf("Total sig (P < 0.05): %d Pos, %d Neg\n",
             sum(df_table_s4$Direction == "Positive"), sum(df_table_s4$Direction == "Negative")))
 print(path_df %>% dplyr::select(Pathway, Direction, NES, P_value, FDR) %>% as.data.frame())
 
-cat("\n=== 3. Panel E Wilcoxon Tests (Foxa1, Luminal, Basal, EMT) ===\n")
+cat("\n=== 3. EMT Verification vs Original Fig. 6f (NES = 3.83, P = 1.01e-05) ===\n")
+cat(sprintf("Current run (seed=123): EMT NES = %.2f | P = %.2e\n", emt_row$NES, emt_row$P_value))
+cat("Leading-edge Top10:", paste(label_df$Gene, collapse = ", "), "\n")
+cat("Overlap with RF Top10:", paste(common_genes, collapse = ", "), "\n")
+print(rf_top10)
+
+# Read-only diagnostic check if seed=123 did not match 3.83 (e.g. if original fig6.R used seed=1212 or MH collection)
+if (abs(emt_row$NES - 3.83) > 0.02) {
+  cat("\n--- [Diagnostic] Testing alternate seed (1212) and msigdbr MH collection (read-only) ---\n")
+  alt_1212 <- run_epi_igsea(epi_obj, hallmark_list, seed_val = 1212)$df_all
+  e1212 <- alt_1212 %>% dplyr::filter(Pathway == emt_name) %>% head(1)
+  cat(sprintf("Alt seed=1212 (H):  EMT NES = %.2f | P = %.2e\n", e1212$NES, e1212$P_value))
+  
+  mh_list <- tryCatch({
+    mh_df <- msigdbr(species = "Mus musculus", collection = "MH")
+    lapply(split(mh_df$gene_symbol, mh_df$gs_name), unique)
+  }, error = function(e) NULL)
+  if (!is.null(mh_list) && length(mh_list) > 0) {
+    alt_mh <- run_epi_igsea(epi_obj, mh_list, seed_val = 123)$df_all
+    emh <- alt_mh %>% dplyr::filter(Pathway == emt_name) %>% head(1)
+    cat(sprintf("Alt seed=123  (MH): EMT NES = %.2f | P = %.2e\n", emh$NES, emh$P_value))
+  }
+}
+
+cat("\n=== 4. Panel E Wilcoxon Tests ===\n")
 for (feat in c("Foxa1", "Luminal", "Basal", "EMT")) {
   for (cmp in comparisons) {
     w_res <- wilcox.test(df_vln[[feat]][df_vln$Group == cmp[1]], df_vln[[feat]][df_vln$Group == cmp[2]])
@@ -379,16 +480,10 @@ for (feat in c("Foxa1", "Luminal", "Basal", "EMT")) {
   }
 }
 
-cat("\n=== 4. Panel F & G: EMT Leading-Edge, RF Top10 & Overlap ===\n")
-cat("EMT NES:", round(emt_row$NES, 3), "| P:", sprintf("%.2e", emt_row$P_value), "\n")
-cat("Leading-edge Top10:", paste(label_df$Gene, collapse = ", "), "\n")
-cat("Overlap (4 genes):", paste(common_genes, collapse = ", "), "\n")
-print(rf_top10)
-
 cat("\n=== 5. Panel H: Transition_Score vs EMT Correlation ===\n")
 cat(sprintf("n = %d | Pearson r = %.4f | P = %.2e\n", nrow(df_h), cor_h$estimate, cor_h$p.value))
 
-cat("\n=== 6. Supp Fig c: 4 Core EMT Genes Wilcoxon Tests ===\n")
+cat("\n=== 6. Supp Fig S2c: 4 Core EMT Genes Wilcoxon Tests ===\n")
 for (g in valid_genes) {
   for (cmp in comparisons) {
     w_res <- wilcox.test(df_vln_4[[g]][df_vln_4$Group == cmp[1]], df_vln_4[[g]][df_vln_4$Group == cmp[2]])
